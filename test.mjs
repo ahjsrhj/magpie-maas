@@ -70,6 +70,29 @@ test("provider.models 走 Anthropic 兼容 /v1/models 并翻页、映射 limit/n
   }
 })
 
+test("provider.models: 直连账号的模型列表和免费列表都显式直连", async () => {
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), proxy: init?.proxy })
+    if (String(url).includes("/model-service/public/page-list")) {
+      return jsonResponse({ success: true, data: { total: 0, items: [] } })
+    }
+    return jsonResponse({ data: [{ id: "m-one", display_name: "Model One" }], has_more: false })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const out = await hooks.provider.models({ models: {} }, {
+      auth: { type: "api", key: "sk-test", metadata: { network: "direct" } },
+    })
+    assert.equal(out["m-one"].name, "Model One")
+    assert.ok(seen.length >= 2)
+    assert.ok(seen.every((x) => x.proxy === ""))
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
 test("fetchFreeModelNames 读模型市场 ?free=true，并在 provider.models 中给免费模型标 free/tag", async () => {
   const orig = globalThis.fetch
   const seen = []
@@ -196,28 +219,72 @@ test("auth.usage 没有控制台 Cookie 时给出提示且不报错", async () =
   assert.match(u.error, /手动填写 Cookie/)
 })
 
+test("auth.usage: 直连账号的剩余积分请求显式直连", async () => {
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), proxy: init?.proxy })
+    return jsonResponse({ success: true, data: { totalRemainingCredit: 123 } })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const u = await hooks.auth.usage(async () => ({
+      type: "api",
+      key: "sk-test",
+      metadata: { consoleCookie: "sid=abc", tenantId: "t-1", network: "direct" },
+    }))
+    assert.equal(u.windows[0].balance, 123)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].proxy, "")
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("auth.loader: 直连账号的模型请求显式直连，代理账号沿用 Magpie 代理", async () => {
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (_url, init) => {
+    seen.push(init?.proxy)
+    return jsonResponse({ ok: true })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const direct = await hooks.auth.loader(async () => ({ type: "api", key: "sk-test", metadata: { network: "direct" } }))
+    await direct.fetch("https://maas-api.antdigital.com/v1/models", { headers: { Authorization: "Bearer sk-test" } })
+    const proxy = await hooks.auth.loader(async () => ({ type: "api", key: "sk-test", metadata: { network: "proxy" } }))
+    await proxy.fetch("https://maas-api.antdigital.com/v1/models", { headers: { Authorization: "Bearer sk-test" } })
+    assert.deepEqual(seen, ["", undefined])
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
 test("auth.methods: API Key 方式可手动填写 tenantId/Cookie；浏览器登录 oauth 仍保留", async () => {
   const hooks = await MaasPlugin({})
   const api = hooks.auth.methods.find((m) => m.type === "api")
   assert.ok(api)
   assert.match(api.label, /手动填写 Cookie/)
-  assert.deepEqual(api.prompts.map((p) => p.key), ["apiKey", "tenantId", "consoleCookie"])
-  assert.deepEqual(api.prompts.map((p) => p.type), ["password", "text", "password"])
-  assert.match(api.prompts[0].placeholder, /sk-\.\.\./)
-  assert.match(api.prompts[1].placeholder, /localStorage/)
-  assert.match(api.prompts[2].placeholder, /name1=value1; name2=value2/)
-  assert.match(api.prompts[1].message, /dtmaas_user_info/)
-  assert.match(api.prompts[2].message, /Network/)
-  assert.match(api.prompts[0].validate(""), /API Key/)
-  assert.equal(api.prompts[0].validate("sk-test"), null)
-  assert.equal(api.prompts[1].validate(""), null)
+  assert.deepEqual(api.prompts.map((p) => p.key), ["network", "apiKey", "tenantId", "consoleCookie"])
+  assert.deepEqual(api.prompts.map((p) => p.type), ["select", "password", "text", "password"])
+  assert.deepEqual(api.prompts[0].options.map((o) => o.value), ["direct", "proxy"])
+  assert.match(api.prompts[0].message, /网络/)
+  assert.match(api.prompts[1].placeholder, /sk-\.\.\./)
+  assert.match(api.prompts[2].placeholder, /localStorage/)
+  assert.match(api.prompts[3].placeholder, /name1=value1; name2=value2/)
+  assert.match(api.prompts[2].message, /dtmaas_user_info/)
+  assert.match(api.prompts[3].message, /Network/)
+  assert.match(api.prompts[1].validate(""), /API Key/)
+  assert.equal(api.prompts[1].validate("sk-test"), null)
   assert.equal(api.prompts[2].validate(""), null)
-  assert.match(api.prompts[2].validate('{"sid":"abc"}'), /Cookie 格式/)
+  assert.equal(api.prompts[3].validate(""), null)
+  assert.match(api.prompts[3].validate('{"sid":"abc"}'), /Cookie 格式/)
   assert.equal(typeof api.authorize, "function")
   const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
   assert.ok(oauth)
   assert.match(oauth.label, /浏览器登录/)
-  assert.deepEqual(oauth.prompts.map((p) => p.key), ["apiKey"])
+  assert.deepEqual(oauth.prompts.map((p) => p.key), ["network", "apiKey"])
+  assert.equal(oauth.prompts[0].type, "select")
   assert.equal(typeof oauth.authorize, "function")
 })
 
@@ -235,18 +302,36 @@ test("manualApiKeyAuthorize: 只填 API Key 时可用模型且不请求控制台
     assert.equal(out.type, "success")
     assert.equal(out.key, "sk-test")
     assert.equal(out.accountId, undefined)
-    assert.equal(out.metadata, undefined)
+    assert.deepEqual(out.metadata, { network: "proxy" })
     assert.equal(called, false)
   } finally {
     globalThis.fetch = orig
   }
 })
 
+test("manualApiKeyAuthorize: 重新登录切换网络时保留已有 tenantId/Cookie", async () => {
+  const hooks = await MaasPlugin({})
+  const api = hooks.auth.methods.find((m) => m.type === "api")
+  const out = await api.authorize(
+    { apiKey: "sk-new", network: "direct" },
+    { account: { type: "api", key: "sk-old", metadata: { tenantId: "t-old", consoleCookie: "sid=old", email: "a@b.com" } } },
+  )
+  assert.equal(out.type, "success")
+  assert.equal(out.key, "sk-new")
+  assert.equal(out.accountId, "t-old")
+  assert.deepEqual(out.metadata, {
+    network: "direct",
+    tenantId: "t-old",
+    consoleCookie: "sid=old",
+    email: "a@b.com",
+  })
+})
+
 test("manualApiKeyAuthorize: 手动填写 tenantId+Cookie 后验证并写入 metadata", async () => {
   const orig = globalThis.fetch
   const seen = []
   globalThis.fetch = async (url, init) => {
-    seen.push({ url: String(url), cookie: init?.headers?.Cookie })
+    seen.push({ url: String(url), cookie: init?.headers?.Cookie, proxy: init?.proxy })
     return jsonResponse({ success: true, data: { totalRemainingCredit: 123 } })
   }
   try {
@@ -254,16 +339,38 @@ test("manualApiKeyAuthorize: 手动填写 tenantId+Cookie 后验证并写入 met
     const api = hooks.auth.methods.find((m) => m.type === "api")
     const out = await api.authorize({
       apiKey: " sk-test ",
+      network: "direct",
       tenantId: "'tenant-1'",
       consoleCookie: "Cookie: sid=abc; x=1",
     })
     assert.equal(out.type, "success")
     assert.equal(out.key, "sk-test")
     assert.equal(out.accountId, "tenant-1")
-    assert.deepEqual(out.metadata, { consoleCookie: "sid=abc; x=1", tenantId: "tenant-1" })
+    assert.deepEqual(out.metadata, { consoleCookie: "sid=abc; x=1", tenantId: "tenant-1", network: "direct" })
     assert.equal(seen.length, 1)
     assert.match(seen[0].url, /\/tenants\/tenant-1\/credit\/plan\/overview$/)
     assert.equal(seen[0].cookie, "sid=abc; x=1")
+    assert.equal(seen[0].proxy, "")
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("manualApiKeyAuthorize: 走代理时不显式设置 proxy，沿用 Magpie 代理", async () => {
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push({ proxy: init?.proxy })
+    return jsonResponse({ success: true, data: { totalRemainingCredit: 123 } })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const api = hooks.auth.methods.find((m) => m.type === "api")
+    const out = await api.authorize({ apiKey: "sk-test", network: "proxy", tenantId: "t-1", consoleCookie: "sid=abc" })
+    assert.equal(out.type, "success")
+    assert.equal(out.metadata.network, "proxy")
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].proxy, undefined)
   } finally {
     globalThis.fetch = orig
   }
@@ -303,6 +410,22 @@ test("manualApiKeyAuthorize: 控制台验证失败时返回 failed", async () =>
     const out = await api.authorize({ apiKey: "sk-test", tenantId: "t-1", consoleCookie: "sid=abc" })
     assert.equal(out.type, "failed")
     assert.match(out.error, /控制台验证失败/)
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("manualApiKeyAuthorize: 代理重置连接时提示改选直连", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => {
+    throw Object.assign(new TypeError("The socket connection was closed unexpectedly"), { code: "ECONNRESET" })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const api = hooks.auth.methods.find((m) => m.type === "api")
+    const out = await api.authorize({ apiKey: "sk-test", network: "proxy", tenantId: "t-1", consoleCookie: "sid=abc" })
+    assert.equal(out.type, "failed")
+    assert.match(out.error, /直连/)
   } finally {
     globalThis.fetch = orig
   }
@@ -384,13 +507,13 @@ test("clientBrowserLoginAuthorize.callback: 等本机助手回传 tenantId+cooki
   const seen = []
   globalThis.fetch = async (url, init) => {
     if (String(url).startsWith("http://127.0.0.1:")) return orig(url, init)
-    seen.push({ url: String(url), cookie: init?.headers?.Cookie })
+    seen.push({ url: String(url), cookie: init?.headers?.Cookie, proxy: init?.proxy })
     return jsonResponse({ success: true, data: { totalRemainingCredit: 123 } })
   }
   try {
     const hooks = await MaasPlugin({})
     const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
-    const flow = await oauth.authorize({ apiKey: "sk-test" })
+    const flow = await oauth.authorize({ network: "direct", apiKey: "sk-test" })
     const state = new URL(flow.url).searchParams.get("state")
     const pending = flow.callback(undefined, { signal: new AbortController().signal })
     const delivered = await fetch(`http://127.0.0.1:${_internal.CLIENT_LOGIN_RESULT_PORT}/__maas_login/result`, {
@@ -405,8 +528,10 @@ test("clientBrowserLoginAuthorize.callback: 等本机助手回传 tenantId+cooki
     assert.equal(out.metadata.tenantId, "t-1")
     assert.equal(out.metadata.consoleCookie, "sid=abc; x=1")
     assert.equal(out.metadata.email, "a@b.com")
+    assert.equal(out.metadata.network, "direct")
     assert.match(seen[0].url, /\/tenants\/t-1\/credit\/plan\/overview$/)
     assert.equal(seen[0].cookie, "sid=abc; x=1")
+    assert.equal(seen[0].proxy, "")
     const again = await fetch(`http://127.0.0.1:${_internal.CLIENT_LOGIN_RESULT_PORT}/__maas_login/result`, {
       method: "POST",
       body: JSON.stringify({ state, tenantId: "t-1", cookie: "x" }),

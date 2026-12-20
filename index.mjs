@@ -27,7 +27,7 @@ const API_BASE = "https://maas-api.antdigital.com/v1"
 const OPENAI_MODELS_URL = "https://maas-api.antdigital.com/compatible-mode/v1/models"
 const CONSOLE_BASE = "https://maas.antdigital.com"
 const FREE_MODELS_URL = "https://maas.antdigital.com/api/v1/model-service/public/page-list"
-const UA = "magpie-maas/0.1.7"
+const UA = "magpie-maas/0.1.8"
 const TIMEOUT_MS = 20000
 
 const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMyZjZiZmYiLz48cGF0aCBkPSJNMTQgNDVWMTloN2wxMSAxNSAxMS0xNWg3djI2aC03VjMwTDMyIDQyIDIxIDMwdjE1eiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPg=="
@@ -53,6 +53,27 @@ function bearerHeaders(apiKey) {
   }
 }
 
+function normalizeNetwork(value) {
+  return String(value ?? "").trim().toLowerCase() === "direct" ? "direct" : "proxy"
+}
+
+function fetchWithNetwork(input, init, network) {
+  if (normalizeNetwork(network) !== "direct") return fetch(input, init)
+  return fetch(input, { ...(init || {}), proxy: "" })
+}
+
+function networkPrompt() {
+  return {
+    type: "select",
+    key: "network",
+    message: "先选择网络方式：直连不经过 Magpie 配置的代理，直接访问 DTMaaS；走代理使用 Magpie 为该供应商/账号配置的代理（没有则使用全局代理）。",
+    options: [
+      { label: "直连", value: "direct", hint: "直接访问 maas.antdigital.com；代理重置连接时选这个" },
+      { label: "走代理", value: "proxy", hint: "使用 Magpie 的全局或供应商/账号代理" },
+    ],
+  }
+}
+
 async function readJsonResponse(res) {
   const text = await res.text()
   let json = null
@@ -67,14 +88,14 @@ async function readJsonResponse(res) {
 /** Anthropic-compatible model list: GET /v1/models (cursor paginated).
  *  API 规定 limit 最大 100（传 200 会 HTTP 400 "limit must be between 1 and 100"），
  *  否则会一直失败并只能退到信息更少的 compatible-mode 列表。 */
-async function fetchAnthropicModels(apiKey) {
+async function fetchAnthropicModels(apiKey, network) {
   const out = []
   let afterId = ""
   for (let page = 0; page < 200; page++) {
     const u = new URL(API_BASE + "/models")
     u.searchParams.set("limit", "100")
     if (afterId) u.searchParams.set("after_id", afterId)
-    const res = await fetch(u, { headers: bearerHeaders(apiKey), signal: AbortSignal.timeout(TIMEOUT_MS) })
+    const res = await fetchWithNetwork(u, { headers: bearerHeaders(apiKey), signal: AbortSignal.timeout(TIMEOUT_MS) }, network)
     const { text, json } = await readJsonResponse(res)
     if (!res.ok) {
       const msg = json?.error?.message || json?.message || text.slice(0, 200)
@@ -89,8 +110,8 @@ async function fetchAnthropicModels(apiKey) {
 }
 
 /** OpenAI-compatible model list: GET /compatible-mode/v1/models (single page). */
-async function fetchOpenAIModels(apiKey) {
-  const res = await fetch(OPENAI_MODELS_URL, { headers: bearerHeaders(apiKey), signal: AbortSignal.timeout(TIMEOUT_MS) })
+async function fetchOpenAIModels(apiKey, network) {
+  const res = await fetchWithNetwork(OPENAI_MODELS_URL, { headers: bearerHeaders(apiKey), signal: AbortSignal.timeout(TIMEOUT_MS) }, network)
   const { text, json } = await readJsonResponse(res)
   if (!res.ok) {
     const msg = json?.error?.message || json?.message || text.slice(0, 200)
@@ -100,16 +121,16 @@ async function fetchOpenAIModels(apiKey) {
   return json.data
 }
 
-async function listModels(apiKey) {
+async function listModels(apiKey, network) {
   let firstError
   try {
-    const listed = await fetchAnthropicModels(apiKey)
+    const listed = await fetchAnthropicModels(apiKey, network)
     if (listed.length) return listed
   } catch (err) {
     firstError = err
   }
   try {
-    return await fetchOpenAIModels(apiKey)
+    return await fetchOpenAIModels(apiKey, network)
   } catch (err) {
     throw firstError || err
   }
@@ -120,7 +141,7 @@ async function listModels(apiKey) {
  * 该接口与 /v1/models 不同：/v1/models 不返回价格/免费字段；
  * 模型市场 API 的 ?free=true 返回「限时免费」的模型（目前 5 个，其中 4 个在 API 列表里）。
  */
-async function fetchFreeModelNames() {
+async function fetchFreeModelNames(network) {
   const names = new Set()
   let total = null
   for (let page = 1; page <= 20; page++) {
@@ -128,7 +149,7 @@ async function fetchFreeModelNames() {
     u.searchParams.set("free", "true")
     u.searchParams.set("page", String(page))
     u.searchParams.set("pageSize", "100")
-    const res = await fetch(u, { headers: { Accept: "application/json", "User-Agent": UA }, signal: AbortSignal.timeout(TIMEOUT_MS) })
+    const res = await fetchWithNetwork(u, { headers: { Accept: "application/json", "User-Agent": UA }, signal: AbortSignal.timeout(TIMEOUT_MS) }, network)
     const { text, json } = await readJsonResponse(res)
     if (!res.ok) throw new Error(`DTMaaS 模型市场 HTTP ${res.status}: ${text.slice(0, 200)}`)
     const items = json?.data?.items
@@ -183,9 +204,9 @@ function unwrapConsole(json) {
   return json
 }
 
-async function fetchCreditOverview(tenantId, cookie) {
+async function fetchCreditOverview(tenantId, cookie, network) {
   const url = `${CONSOLE_BASE}/api/v1/tenants/${encodeURIComponent(tenantId)}/credit/plan/overview`
-  const res = await fetch(url, {
+  const res = await fetchWithNetwork(url, {
     headers: {
       Accept: "application/json",
       Cookie: cookie,
@@ -193,7 +214,7 @@ async function fetchCreditOverview(tenantId, cookie) {
       Referer: `${CONSOLE_BASE}/console/token-plan`,
     },
     signal: AbortSignal.timeout(TIMEOUT_MS),
-  })
+  }, network)
   const { text, json } = await readJsonResponse(res)
   if (!res.ok) {
     const msg = json?.errorMsg || json?.errorDetail || text.slice(0, 200)
@@ -274,6 +295,11 @@ function usageFromOverview(d, tenantId) {
 function looksLikeConsoleSessionMissing(err) {
   const s = String(err?.message || "")
   return /HTTP 403|Forbidden|verifyUserSession|errorCode":10002/.test(s)
+}
+
+function looksLikeProxyReset(err) {
+  const s = String(err?.message || "")
+  return /ECONNRESET|socket connection was closed|proxyconnect|UnsupportedProxyProtocol/i.test(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -493,6 +519,7 @@ async function waitForBrowserLogin(state, { timeoutMs = 300000, intervalMs = 150
 async function browserLoginAuthorize(inputs) {
   const apiKey = String(inputs?.apiKey || "").trim()
   if (!apiKey) throw new Error("请先填 DTMaaS API Key（和 API Key 登录同一个 Key）")
+  const network = normalizeNetwork(inputs?.network)
   const state = await startBrowserLogin()
   return {
     url: `${CONSOLE_BASE}/console/token-plan`,
@@ -503,7 +530,7 @@ async function browserLoginAuthorize(inputs) {
         const r = await waitForBrowserLogin(state, { signal: opts?.signal })
         if (!r.ok) return { type: "failed", error: r.error }
         let verified = false
-        try { await fetchCreditOverview(r.tenantId, r.cookie); verified = true } catch {}
+        try { await fetchCreditOverview(r.tenantId, r.cookie, network); verified = true } catch {}
         const email = r.userInfo?.email || r.userInfo?.userEmail || r.userInfo?.mail || ""
         return {
           type: "success",
@@ -512,6 +539,7 @@ async function browserLoginAuthorize(inputs) {
           metadata: {
             consoleCookie: r.cookie,
             tenantId: r.tenantId,
+            network,
             ...(email ? { email: String(email) } : {}),
             ...(verified ? {} : { consoleVerified: false }),
           },
@@ -627,6 +655,7 @@ function startClientLoginServer() {
 async function clientBrowserLoginAuthorize(inputs) {
   const apiKey = String(inputs?.apiKey || "").trim()
   if (!apiKey) throw new Error("请先填 DTMaaS API Key（和 API Key 登录同一个 Key）")
+  const network = normalizeNetwork(inputs?.network)
   startClientLoginServer()
   const state = randomBytes(16).toString("hex")
   let resolveResult
@@ -656,16 +685,19 @@ async function clientBrowserLoginAuthorize(inputs) {
         const cookie = String(result.cookie || "").trim()
         if (!tenantId || !cookie) return { type: "failed", error: "本机登录助手没有读到 tenantId 或控制台 Cookie，请重试" }
         try {
-          await fetchCreditOverview(tenantId, cookie)
+          await fetchCreditOverview(tenantId, cookie, network)
         } catch (err) {
-          return { type: "failed", error: `控制台验证失败：${err?.message || String(err)}。请重新点「浏览器登录」再试。` }
+          const hint = looksLikeProxyReset(err)
+            ? "如果当前选的是「走代理」，请重新添加账号并在第一步改选「直连」。"
+            : "请重新点「浏览器登录」再试。"
+          return { type: "failed", error: `控制台验证失败：${err?.message || String(err)}。${hint}` }
         }
         const email = String(result.email || "").trim()
         return {
           type: "success",
           key: apiKey,
           accountId: tenantId,
-          metadata: { consoleCookie: cookie, tenantId, ...(email ? { email } : {}) },
+          metadata: { consoleCookie: cookie, tenantId, network, ...(email ? { email } : {}) },
         }
       } finally {
         pendingClientLogins.delete(state)
@@ -715,20 +747,31 @@ function isValidConsoleCookie(cookie) {
  * credit/plan/overview 验证，再写入 metadata，供 auth.usage 读取剩余积分。
  * 这条路径不依赖 MAGPIE_PUBLIC_URL、反向代理或本机登录助手，适用于 Docker / 网关模式。
  */
-async function manualApiKeyAuthorize(inputs = {}) {
+async function manualApiKeyAuthorize(inputs = {}, ctx = {}) {
   const apiKey = String(inputs?.apiKey ?? inputs?.key ?? "").trim()
   if (!apiKey) return { type: "failed", error: "请填写 DTMaaS API Key（格式 sk-...）" }
   if (/\s/.test(apiKey)) return { type: "failed", error: "API Key 必须是单行且不含空格（格式 sk-...）" }
 
+  const network = normalizeNetwork(inputs?.network)
   const tenantId = normalizeConsoleTenantId(inputs?.tenantId)
   const cookie = normalizeConsoleCookie(inputs?.consoleCookie ?? inputs?.cookie)
   const email = String(inputs?.email ?? "").trim()
 
   if (!tenantId && !cookie) {
+    const old = ctx?.account?.metadata || {}
+    const oldTenant = normalizeConsoleTenantId(old.tenantId)
+    const oldCookie = normalizeConsoleCookie(old.consoleCookie ?? old.cookie)
+    const oldEmail = String(old.email ?? "").trim()
+    const keepConsole = Boolean(oldTenant && oldCookie)
     return {
       type: "success",
       key: apiKey,
-      ...(email ? { metadata: { email } } : {}),
+      ...(keepConsole ? { accountId: oldTenant } : {}),
+      metadata: {
+        network,
+        ...(keepConsole ? { tenantId: oldTenant, consoleCookie: oldCookie } : {}),
+        ...(email || oldEmail ? { email: email || oldEmail } : {}),
+      },
     }
   }
   if (!tenantId || !cookie) {
@@ -742,11 +785,14 @@ async function manualApiKeyAuthorize(inputs = {}) {
   }
 
   try {
-    await fetchCreditOverview(tenantId, cookie)
+    await fetchCreditOverview(tenantId, cookie, network)
   } catch (err) {
+    const hint = looksLikeProxyReset(err)
+      ? "如果当前选的是「走代理」，请重新添加账号并在第一步改选「直连」。"
+      : "请检查 tenantId 和 Cookie 是否完整（Cookie 需从 Network 面板复制，包含 HttpOnly）。"
     return {
       type: "failed",
-      error: `控制台验证失败：${err?.message || String(err)}。请检查 tenantId 和 Cookie 是否完整（Cookie 需从 Network 面板复制，包含 HttpOnly）。`,
+      error: `控制台验证失败：${err?.message || String(err)}。${hint}`,
     }
   }
 
@@ -754,7 +800,7 @@ async function manualApiKeyAuthorize(inputs = {}) {
     type: "success",
     key: apiKey,
     accountId: tenantId,
-    metadata: { consoleCookie: cookie, tenantId, ...(email ? { email } : {}) },
+    metadata: { consoleCookie: cookie, tenantId, network, ...(email ? { email } : {}) },
   }
 }
 
@@ -780,6 +826,7 @@ export async function MaasAuthPlugin(_input, _options) {
           label: "DTMaaS API Key（可手动填写 Cookie）",
           placeholder: "sk-...（单行，无空格；maas.antdigital.com 控制台 › API Key）",
           prompts: [
+            networkPrompt(),
             {
               type: "password",
               key: "apiKey",
@@ -821,6 +868,7 @@ export async function MaasAuthPlugin(_input, _options) {
           type: "oauth",
           label: "浏览器登录（在当前电脑的浏览器打开）",
           prompts: [
+            networkPrompt(),
             {
               type: "text",
               key: "apiKey",
@@ -835,7 +883,12 @@ export async function MaasAuthPlugin(_input, _options) {
       async loader(getAuth) {
         const auth = await getAuth()
         if (auth?.type !== "api") return {}
-        return { baseURL: API_BASE, apiKey: auth.key }
+        const network = normalizeNetwork(auth.metadata?.network)
+        return {
+          baseURL: API_BASE,
+          apiKey: auth.key,
+          fetch: (input, init) => fetchWithNetwork(input, init, network),
+        }
       },
 
       async usage(getAuth) {
@@ -844,6 +897,7 @@ export async function MaasAuthPlugin(_input, _options) {
         const md = auth.metadata || {}
         const cookie = String(md.consoleCookie || md.cookie || "").trim()
         const tenantId = String(md.tenantId || "").trim()
+        const network = normalizeNetwork(md.network)
         if (!cookie || !tenantId) {
           return {
             windows: [],
@@ -851,12 +905,14 @@ export async function MaasAuthPlugin(_input, _options) {
           }
         }
         try {
-          const d = await fetchCreditOverview(tenantId, cookie)
+          const d = await fetchCreditOverview(tenantId, cookie, network)
           return usageFromOverview(d, tenantId)
         } catch (err) {
           const msg = looksLikeConsoleSessionMissing(err)
             ? "控制台 Cookie 已失效或没有权限（HTTP 403）"
-            : `剩余积分读取失败：${err.message}`
+            : looksLikeProxyReset(err)
+              ? `剩余积分读取失败：${err.message}。当前账号可能走了会重置连接的代理，请重新添加账号并在第一步选择「直连」。`
+              : `剩余积分读取失败：${err.message}`
           return { windows: [], error: msg }
         }
       },
@@ -867,11 +923,12 @@ export async function MaasAuthPlugin(_input, _options) {
       async models(provider, ctx = {}) {
         const auth = ctx?.auth
         if (auth?.type !== "api") return provider?.models || {}
+        const network = normalizeNetwork(auth.metadata?.network)
         try {
           // 模型列表与「免费」标记并行拉取；免费接口失败时保留上一次的免费标记，不影响模型列表本身
           const [list, freeNames] = await Promise.all([
-            listModels(auth.key),
-            fetchFreeModelNames().catch(() => null),
+            listModels(auth.key, network),
+            fetchFreeModelNames(network).catch(() => null),
           ])
           if (!list.length) return provider?.models || {}
           const prev = provider?.models || {}
@@ -886,7 +943,7 @@ export async function MaasAuthPlugin(_input, _options) {
         } catch (err) {
           const fallback = Object.assign({}, provider?.models || {})
           fallback[Symbol.for("magpie.fellBack")] = true
-          fallback[Symbol.for("magpie.fellBackWhy")] = `DTMaaS 模型列表获取失败：${err.message}`
+          fallback[Symbol.for("magpie.fellBackWhy")] = `DTMaaS 模型列表获取失败：${err.message}${looksLikeProxyReset(err) ? "。当前账号可能走了会重置连接的代理，请重新添加账号并在第一步选择「直连」。" : ""}`
           return fallback
         }
       },

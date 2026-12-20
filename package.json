@@ -1,7 +1,7 @@
 {
   "name": "@maodao/magpie-dtmaas",
-  "version": "0.1.7",
-  "description": "Magpie provider plugin for Ant Digital DTMaaS (maas.antdigital.com): API key sign-in, optional manual Cookie/tenant ID for Docker/gateway mode, live model catalog, remaining Credits.",
+  "version": "0.1.8",
+  "description": "Magpie provider plugin for Ant Digital DTMaaS (maas.antdigital.com): direct/proxy network selection, API key sign-in, optional manual Cookie/tenant ID for Docker/gateway mode, live model catalog, remaining Credits.",
   "type": "module",
   "main": "./opencode.mjs",
   "files": [
@@ -31,8 +31,8 @@
   "magpie": {
     "name": "蚂蚁数科 DTMaaS",
     "summary": {
-      "en": "Ant Digital DTMaaS (maas.antdigital.com) for Magpie: API key sign-in, optional manual Cookie/tenant ID for Docker/gateway mode, live models, remaining Credits.",
-      "zh": "蚂蚁数科 DTMaaS（maas.antdigital.com）：API Key 登录，支持 Docker/网关模式手动填写 Cookie/租户 ID，自动获取模型列表并查询剩余 Credits。"
+      "en": "Ant Digital DTMaaS (maas.antdigital.com) for Magpie: direct/proxy network selection, API key sign-in, optional manual Cookie/tenant ID for Docker/gateway mode, live models, remaining Credits.",
+      "zh": "蚂蚁数科 DTMaaS（maas.antdigital.com）：支持添加账号时选择直连/代理，API Key 登录，Docker/网关模式可手动填写 Cookie/租户 ID，自动获取模型列表并查询剩余 Credits。"
     },
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMyZjZiZmYiLz48cGF0aCBkPSJNMTQgNDVWMTloN2wxMSAxNSAxMS0xNWg3djI2aC03VjMwTDMyIDQyIDIxIDMwdjE1eiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPg==",
     "maxConcurrency": 4

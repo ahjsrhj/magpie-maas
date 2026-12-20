@@ -10,7 +10,7 @@
 
 | 功能 | 说明 |
 |---|---|
-| API Key 登录 | 在 maas.antdigital.com 控制台「API Key」页面创建的 MaaS API Key；可同时手动填写 `tenantId` + 控制台 Cookie（Docker / 网关模式） |
+| API Key 登录 | 在 maas.antdigital.com 控制台「API Key」页面创建的 MaaS API Key；添加账号时先选择直连/代理，并可手动填写 `tenantId` + 控制台 Cookie（Docker / 网关模式） |
 | **模型列表自动获取** | `provider.models` 实时调用 `GET https://maas-api.antdigital.com/v1/models`（Anthropic 兼容，支持游标分页 `after_id`）→ 自动映射 `display_name`、`max_input_tokens`、`max_tokens`、`created_at`；该接口不可用时回退 `GET https://maas-api.antdigital.com/compatible-mode/v1/models`（OpenAI 兼容，一次返回全量） |
 | **剩余积分（Credits）** | `auth.usage` 调用 DTMaaS 控制台 `GET /api/v1/tenants/{tenantId}/credit/plan/overview`，返回总 Credits、剩余 Credits（`balance` 窗口，路由按它走）、本月已消费，以及每个生效套餐的已用/剩余 |
 | 失败保护 | 模型列表全部失败时 `magpie.fellBack`，保留上一次的列表并注明原因；控制台 Cookie 失效（403）时给出提示，不把账号标记为失效 |
@@ -39,10 +39,16 @@ magpie plugin add @maodao/magpie-dtmaas
 在 [maas.antdigital.com](https://maas.antdigital.com) 控制台 → API Key 页面创建，形如 `sk-...`。
 保存后即可使用：`provider.models` 会自动拉取这个 Key 可访问的模型并刷新目录。
 
+添加账号时，第一步会先选择网络方式，再输入 Key 等字段。网络选择会写入账号 metadata，之后该账号的模型列表、控制台验证和剩余积分请求都按这个选择执行：
+
+- **直连**：插件的 DTMaaS 请求显式绕过 Magpie 配置的代理，直接访问 `maas.antdigital.com` / `maas-api.antdigital.com`。
+- **走代理**：沿用 Magpie 为该供应商/账号配置的代理；没有单独配置时使用 Magpie 的全局代理。
+
 需要显示「剩余积分」时，选「**DTMaaS API Key（可手动填写 Cookie）**」，会依次询问以下字段：
 
 | 字段 | 是否必填 | 格式 | 获取方式 |
 |---|---|---|---|
+| `network` | 必选 | `direct`（直连）/ `proxy`（走代理） | 添加账号第一步选择；如果容器内代理会重置 `maas.antdigital.com` 连接，请选「直连」 |
 | `apiKey` | 必填 | `sk-...`，单行、无空格 | [maas.antdigital.com](https://maas.antdigital.com) 控制台 → API Key 页面创建并复制 |
 | `tenantId` | 与 Cookie 成对填写 | 单个 ID，不带引号、空格或 `tenantId:` 前缀 | 登录 `https://maas.antdigital.com/console/token-plan` → F12 → Console，执行 `JSON.parse(localStorage.getItem('dtmaas_user_info')||'{}').tenantId`（为空时取 `userId`） |
 | `consoleCookie` | 与 `tenantId` 成对填写 | `name1=value1; name2=value2; ...`，单行、分号+空格分隔，不带 `Cookie:` 前缀 | 在同一已登录页面按 F12 → Network → 刷新 → 点任一 `maas.antdigital.com` 请求 → Headers → Request Headers，复制完整 Cookie 值（含 HttpOnly；不要用 `document.cookie`） |
@@ -57,7 +63,7 @@ magpie plugin add @maodao/magpie-dtmaas
 
 云端 Magpie 跑在 Linux 服务器上，不能也不该在服务器上启动 Chrome。流程是：
 
-1. 按提示填一次 DTMaaS API Key（和 API Key 登录用同一个 Key，成功后合并到同一个账号）。
+1. 按提示先选择网络方式（直连 / 走代理），再填一次 DTMaaS API Key（和 API Key 登录用同一个 Key，成功后合并到同一个账号）。
 2. Magpie 在**你当前电脑的浏览器**打开插件提供的 `/__maas_login/start?state=…` 页面；
    该页面调用本机的 **magpie-maas 登录助手**（`http://127.0.0.1:37841/start`）。
 3. 登录助手在你电脑上启动一个**全新的专用无痕 Chrome/Edge 窗口**
@@ -71,9 +77,8 @@ magpie plugin add @maodao/magpie-dtmaas
    （Magpie 按 accountId 匹配账号，避免多个账号/重新登录时串号）。`auth.usage` 马上显示 **Credits 剩余**。
    无痕窗口自动关闭，**不需要手输验证码或粘贴 Cookie**。
 
-> ⚠ 重新提交 API Key 时，如果 `tenantId` 和 `consoleCookie` 留空，会把该账号已有的 consoleCookie/tenantId 覆盖掉
-> （显示「还没有控制台会话」）。需要补回或更新时，直接在「DTMaaS API Key（可手动填写 Cookie）」里同时填写
-> Key + `tenantId` + `consoleCookie` 即可，不再依赖浏览器登录。
+> 需要更换控制台会话时，在「DTMaaS API Key（可手动填写 Cookie）」里重新填写 `tenantId` + `consoleCookie`；
+> 如果只是切换直连/代理，在账号的「重新登录」里选择新的网络方式并让这两项留空，插件会保留该账号已有的控制台信息。
 
 #### 本机登录助手
 
