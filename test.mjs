@@ -193,18 +193,119 @@ test("auth.usage 没有控制台 Cookie 时给出提示且不报错", async () =
   const u = await hooks.auth.usage(async () => ({ type: "api", key: "sk-test", metadata: {} }))
   assert.deepEqual(u.windows, [])
   assert.match(u.error, /浏览器登录/)
+  assert.match(u.error, /手动填写 Cookie/)
 })
 
-test("auth.methods: API Key 方式不再要手填 Cookie；另有浏览器登录 oauth 方式", async () => {
+test("auth.methods: API Key 方式可手动填写 tenantId/Cookie；浏览器登录 oauth 仍保留", async () => {
   const hooks = await MaasPlugin({})
   const api = hooks.auth.methods.find((m) => m.type === "api")
   assert.ok(api)
-  assert.equal(api.prompts, undefined)
+  assert.match(api.label, /手动填写 Cookie/)
+  assert.deepEqual(api.prompts.map((p) => p.key), ["apiKey", "tenantId", "consoleCookie"])
+  assert.deepEqual(api.prompts.map((p) => p.type), ["password", "text", "password"])
+  assert.match(api.prompts[0].placeholder, /sk-\.\.\./)
+  assert.match(api.prompts[1].placeholder, /localStorage/)
+  assert.match(api.prompts[2].placeholder, /name1=value1; name2=value2/)
+  assert.match(api.prompts[1].message, /dtmaas_user_info/)
+  assert.match(api.prompts[2].message, /Network/)
+  assert.match(api.prompts[0].validate(""), /API Key/)
+  assert.equal(api.prompts[0].validate("sk-test"), null)
+  assert.equal(api.prompts[1].validate(""), null)
+  assert.equal(api.prompts[2].validate(""), null)
+  assert.match(api.prompts[2].validate('{"sid":"abc"}'), /Cookie 格式/)
+  assert.equal(typeof api.authorize, "function")
   const oauth = hooks.auth.methods.find((m) => m.type === "oauth")
   assert.ok(oauth)
   assert.match(oauth.label, /浏览器登录/)
   assert.deepEqual(oauth.prompts.map((p) => p.key), ["apiKey"])
   assert.equal(typeof oauth.authorize, "function")
+})
+
+test("manualApiKeyAuthorize: 只填 API Key 时可用模型且不请求控制台", async () => {
+  const orig = globalThis.fetch
+  let called = false
+  globalThis.fetch = async () => {
+    called = true
+    return jsonResponse({ success: true, data: {} })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const api = hooks.auth.methods.find((m) => m.type === "api")
+    const out = await api.authorize({ apiKey: "sk-test" })
+    assert.equal(out.type, "success")
+    assert.equal(out.key, "sk-test")
+    assert.equal(out.accountId, undefined)
+    assert.equal(out.metadata, undefined)
+    assert.equal(called, false)
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("manualApiKeyAuthorize: 手动填写 tenantId+Cookie 后验证并写入 metadata", async () => {
+  const orig = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), cookie: init?.headers?.Cookie })
+    return jsonResponse({ success: true, data: { totalRemainingCredit: 123 } })
+  }
+  try {
+    const hooks = await MaasPlugin({})
+    const api = hooks.auth.methods.find((m) => m.type === "api")
+    const out = await api.authorize({
+      apiKey: " sk-test ",
+      tenantId: "'tenant-1'",
+      consoleCookie: "Cookie: sid=abc; x=1",
+    })
+    assert.equal(out.type, "success")
+    assert.equal(out.key, "sk-test")
+    assert.equal(out.accountId, "tenant-1")
+    assert.deepEqual(out.metadata, { consoleCookie: "sid=abc; x=1", tenantId: "tenant-1" })
+    assert.equal(seen.length, 1)
+    assert.match(seen[0].url, /\/tenants\/tenant-1\/credit\/plan\/overview$/)
+    assert.equal(seen[0].cookie, "sid=abc; x=1")
+  } finally {
+    globalThis.fetch = orig
+  }
+})
+
+test("manualApiKeyAuthorize: 校验必填项、成对填写和格式", async () => {
+  const hooks = await MaasPlugin({})
+  const api = hooks.auth.methods.find((m) => m.type === "api")
+
+  const noKey = await api.authorize({})
+  assert.equal(noKey.type, "failed")
+  assert.match(noKey.error, /API Key/)
+
+  const onlyTenant = await api.authorize({ apiKey: "sk-test", tenantId: "t-1" })
+  assert.equal(onlyTenant.type, "failed")
+  assert.match(onlyTenant.error, /必须同时填写/)
+
+  const onlyCookie = await api.authorize({ apiKey: "sk-test", consoleCookie: "sid=abc" })
+  assert.equal(onlyCookie.type, "failed")
+  assert.match(onlyCookie.error, /必须同时填写/)
+
+  const badTenant = await api.authorize({ apiKey: "sk-test", tenantId: '{"tenantId":"t"}', consoleCookie: "sid=abc" })
+  assert.equal(badTenant.type, "failed")
+  assert.match(badTenant.error, /tenantId 格式/)
+
+  const badCookie = await api.authorize({ apiKey: "sk-test", tenantId: "t-1", consoleCookie: '{"sid":"abc"}' })
+  assert.equal(badCookie.type, "failed")
+  assert.match(badCookie.error, /Cookie 格式/)
+})
+
+test("manualApiKeyAuthorize: 控制台验证失败时返回 failed", async () => {
+  const orig = globalThis.fetch
+  globalThis.fetch = async () => jsonResponse({ success: false, errorMsg: "Forbidden", errorCode: 10002 }, 403)
+  try {
+    const hooks = await MaasPlugin({})
+    const api = hooks.auth.methods.find((m) => m.type === "api")
+    const out = await api.authorize({ apiKey: "sk-test", tenantId: "t-1", consoleCookie: "sid=abc" })
+    assert.equal(out.type, "failed")
+    assert.match(out.error, /控制台验证失败/)
+  } finally {
+    globalThis.fetch = orig
+  }
 })
 
 test("auth.usage 遇到 403 时给出 cookie 失效提示", async () => {

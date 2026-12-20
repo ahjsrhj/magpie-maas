@@ -27,7 +27,7 @@ const API_BASE = "https://maas-api.antdigital.com/v1"
 const OPENAI_MODELS_URL = "https://maas-api.antdigital.com/compatible-mode/v1/models"
 const CONSOLE_BASE = "https://maas.antdigital.com"
 const FREE_MODELS_URL = "https://maas.antdigital.com/api/v1/model-service/public/page-list"
-const UA = "magpie-maas/0.1.6"
+const UA = "magpie-maas/0.1.7"
 const TIMEOUT_MS = 20000
 
 const ICON = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMyZjZiZmYiLz48cGF0aCBkPSJNMTQgNDVWMTloN2wxMSAxNSAxMS0xNWg3djI2aC03VjMwTDMyIDQyIDIxIDMwdjE1eiIgZmlsbD0iI2ZmZiIvPjwvc3ZnPg=="
@@ -676,7 +676,89 @@ async function clientBrowserLoginAuthorize(inputs) {
   }
 }
 
-export default async function MaasPlugin(_input, _options) {
+function normalizeConsoleTenantId(value) {
+  let tenantId = String(value ?? "").trim()
+  tenantId = tenantId.replace(/^tenantId\s*[:=]\s*/i, "").trim()
+  if ((tenantId.startsWith('"') && tenantId.endsWith('"')) || (tenantId.startsWith("'") && tenantId.endsWith("'"))) {
+    tenantId = tenantId.slice(1, -1).trim()
+  }
+  return tenantId
+}
+
+function normalizeConsoleCookie(value) {
+  let cookie = String(value ?? "").trim()
+  cookie = cookie.replace(/^cookie\s*:\s*/i, "").trim()
+  cookie = cookie.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim()
+  if ((cookie.startsWith('"') && cookie.endsWith('"')) || (cookie.startsWith("'") && cookie.endsWith("'"))) {
+    cookie = cookie.slice(1, -1).trim()
+  }
+  return cookie
+}
+
+function isValidConsoleTenantId(tenantId) {
+  return Boolean(tenantId) && tenantId.length <= 128 && !/[\s{}"'`=;]/.test(tenantId)
+}
+
+function isValidConsoleCookie(cookie) {
+  if (!cookie || /^[\[{]/.test(cookie)) return false
+  const pairs = cookie.split(";").map((part) => part.trim()).filter(Boolean)
+  return pairs.length > 0 && pairs.every((pair) => {
+    const eq = pair.indexOf("=")
+    return eq > 0 && pair.slice(0, eq).trim().length > 0
+  })
+}
+
+/**
+ * 手动填写 API Key 时的可选控制台信息。
+ *
+ * 只填 API Key 时仅启用模型；同时填写 tenantId + 控制台 Cookie 时，先调用
+ * credit/plan/overview 验证，再写入 metadata，供 auth.usage 读取剩余积分。
+ * 这条路径不依赖 MAGPIE_PUBLIC_URL、反向代理或本机登录助手，适用于 Docker / 网关模式。
+ */
+async function manualApiKeyAuthorize(inputs = {}) {
+  const apiKey = String(inputs?.apiKey ?? inputs?.key ?? "").trim()
+  if (!apiKey) return { type: "failed", error: "请填写 DTMaaS API Key（格式 sk-...）" }
+  if (/\s/.test(apiKey)) return { type: "failed", error: "API Key 必须是单行且不含空格（格式 sk-...）" }
+
+  const tenantId = normalizeConsoleTenantId(inputs?.tenantId)
+  const cookie = normalizeConsoleCookie(inputs?.consoleCookie ?? inputs?.cookie)
+  const email = String(inputs?.email ?? "").trim()
+
+  if (!tenantId && !cookie) {
+    return {
+      type: "success",
+      key: apiKey,
+      ...(email ? { metadata: { email } } : {}),
+    }
+  }
+  if (!tenantId || !cookie) {
+    return { type: "failed", error: "tenantId 和 Cookie 必须同时填写；只使用模型时两项都留空。" }
+  }
+  if (!isValidConsoleTenantId(tenantId)) {
+    return { type: "failed", error: "tenantId 格式不正确：请填单个 ID，不要带引号、空格、花括号或 tenantId: 前缀。" }
+  }
+  if (!isValidConsoleCookie(cookie)) {
+    return { type: "failed", error: "Cookie 格式不正确：请填 name1=value1; name2=value2; ...（单行，不含 Cookie: 前缀）。" }
+  }
+
+  try {
+    await fetchCreditOverview(tenantId, cookie)
+  } catch (err) {
+    return {
+      type: "failed",
+      error: `控制台验证失败：${err?.message || String(err)}。请检查 tenantId 和 Cookie 是否完整（Cookie 需从 Network 面板复制，包含 HttpOnly）。`,
+    }
+  }
+
+  return {
+    type: "success",
+    key: apiKey,
+    accountId: tenantId,
+    metadata: { consoleCookie: cookie, tenantId, ...(email ? { email } : {}) },
+  }
+}
+
+export async function MaasAuthPlugin(_input, _options) {
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
@@ -695,8 +777,45 @@ export default async function MaasPlugin(_input, _options) {
       methods: [
         {
           type: "api",
-          label: "DTMaaS API Key",
-          placeholder: "sk-...（maas.antdigital.com 控制台 › API Key）",
+          label: "DTMaaS API Key（可手动填写 Cookie）",
+          placeholder: "sk-...（单行，无空格；maas.antdigital.com 控制台 › API Key）",
+          prompts: [
+            {
+              type: "password",
+              key: "apiKey",
+              message: "DTMaaS API Key（必填）：在 https://maas.antdigital.com 控制台 › API Key 创建并复制，和 API Key 登录使用同一个 Key。",
+              placeholder: "sk-...（单行，无空格；maas.antdigital.com 控制台 › API Key）",
+              validate: (value) => {
+                const apiKey = String(value ?? "").trim()
+                if (!apiKey) return "请填写 DTMaaS API Key（格式 sk-...）"
+                if (/\s/.test(apiKey)) return "API Key 必须是单行且不含空格（格式 sk-...）"
+                return null
+              },
+            },
+            {
+              type: "text",
+              key: "tenantId",
+              message: "租户 ID（可留空；手动配置剩余积分时填写）：登录 https://maas.antdigital.com/console/token-plan → F12 → Console，执行 JSON.parse(localStorage.getItem('dtmaas_user_info')||'{}').tenantId（为空时取 userId）。需与下一项 Cookie 同时填写。",
+              placeholder: "单个 ID，无引号/空格；来自 localStorage['dtmaas_user_info'].tenantId",
+              validate: (value) => {
+                const tenantId = normalizeConsoleTenantId(value)
+                if (!tenantId || isValidConsoleTenantId(tenantId)) return null
+                return "tenantId 格式不正确：请填单个 ID，不要带引号、空格、花括号或 tenantId: 前缀。"
+              },
+            },
+            {
+              type: "password",
+              key: "consoleCookie",
+              message: "控制台 Cookie（可留空；与租户 ID 同时填写）：在同一已登录页面按 F12 → Network → 刷新 → 点任一 maas.antdigital.com 请求 → Headers → Request Headers，复制完整 Cookie 值（含 HttpOnly；不要用 document.cookie，也不要带 Cookie: 前缀）。",
+              placeholder: "name1=value1; name2=value2; ...（单行，分号+空格分隔，不含 Cookie: 前缀）",
+              validate: (value) => {
+                const cookie = normalizeConsoleCookie(value)
+                if (!cookie || isValidConsoleCookie(cookie)) return null
+                return "Cookie 格式不正确：请填 name1=value1; name2=value2; ...（单行，不含 Cookie: 前缀）。"
+              },
+            },
+          ],
+          authorize: manualApiKeyAuthorize,
         },
         {
           type: "oauth",
@@ -705,8 +824,8 @@ export default async function MaasPlugin(_input, _options) {
             {
               type: "text",
               key: "apiKey",
-              message: "DTMaaS API Key（和 API Key 登录用同一个 Key，登录成功后会合并到这个账号）",
-              placeholder: "sk-...",
+              message: "DTMaaS API Key（和 API Key 登录用同一个 Key，登录成功后会合并到这个账号；Docker / 网关模式请改用「DTMaaS API Key（可手动填写 Cookie）」）",
+              placeholder: "sk-...（单行，无空格；maas.antdigital.com 控制台 › API Key）",
             },
           ],
           authorize: clientBrowserLoginAuthorize,
@@ -728,7 +847,7 @@ export default async function MaasPlugin(_input, _options) {
         if (!cookie || !tenantId) {
           return {
             windows: [],
-            error: "还没有控制台会话：点「浏览器登录（自动获取 Cookie / 租户 ID）」授权一次，就能读剩余积分",
+            error: "还没有控制台会话：点「浏览器登录」授权，或在「DTMaaS API Key（可手动填写 Cookie）」里填写 tenantId + 控制台 Cookie，就能读剩余积分",
           }
         }
         try {
@@ -774,6 +893,8 @@ export default async function MaasPlugin(_input, _options) {
     },
   }
 }
+
+export default MaasAuthPlugin
 
 export const _internal = {
   PROVIDER,

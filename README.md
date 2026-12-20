@@ -10,26 +10,46 @@
 
 | 功能 | 说明 |
 |---|---|
-| API Key 登录 | 在 maas.antdigital.com 控制台「API Key」页面创建的 MaaS API Key |
+| API Key 登录 | 在 maas.antdigital.com 控制台「API Key」页面创建的 MaaS API Key；可同时手动填写 `tenantId` + 控制台 Cookie（Docker / 网关模式） |
 | **模型列表自动获取** | `provider.models` 实时调用 `GET https://maas-api.antdigital.com/v1/models`（Anthropic 兼容，支持游标分页 `after_id`）→ 自动映射 `display_name`、`max_input_tokens`、`max_tokens`、`created_at`；该接口不可用时回退 `GET https://maas-api.antdigital.com/compatible-mode/v1/models`（OpenAI 兼容，一次返回全量） |
 | **剩余积分（Credits）** | `auth.usage` 调用 DTMaaS 控制台 `GET /api/v1/tenants/{tenantId}/credit/plan/overview`，返回总 Credits、剩余 Credits（`balance` 窗口，路由按它走）、本月已消费，以及每个生效套餐的已用/剩余 |
 | 失败保护 | 模型列表全部失败时 `magpie.fellBack`，保留上一次的列表并注明原因；控制台 Cookie 失效（403）时给出提示，不把账号标记为失效 |
 
 ## 安装
 
+从 npm 安装：
+
+```sh
+magpie plugin add @maodao/magpie-dtmaas
+```
+
+本地开发时也可以直接加载目录：
+
 ```powershell
 # 在插件目录（本目录）执行：目录就地加载
 & "C:\Users\zaocan\Desktop\magpie-windows-amd64.exe" plugin add .
 ```
 
-或把本目录路径给 `plugin add`。装好后到 Magpie「模型 → 供应商」能看到「蚂蚁数科 DTMaaS」，点登录。
+装好后到 Magpie「模型 → 供应商」能看到「蚂蚁数科 DTMaaS」，点登录。登录信息由 Magpie 保存在配置目录的 `plugin-auth.json`（与 OpenCode 的 `auth.json` 格式相同）。
 
 ## 登录（两种方式）
 
-### 1. DTMaaS API Key
+### 1. DTMaaS API Key（可手动填写 Cookie / 租户 ID）
 
 在 [maas.antdigital.com](https://maas.antdigital.com) 控制台 → API Key 页面创建，形如 `sk-...`。
 保存后即可使用：`provider.models` 会自动拉取这个 Key 可访问的模型并刷新目录。
+
+需要显示「剩余积分」时，选「**DTMaaS API Key（可手动填写 Cookie）**」，会依次询问以下字段：
+
+| 字段 | 是否必填 | 格式 | 获取方式 |
+|---|---|---|---|
+| `apiKey` | 必填 | `sk-...`，单行、无空格 | [maas.antdigital.com](https://maas.antdigital.com) 控制台 → API Key 页面创建并复制 |
+| `tenantId` | 与 Cookie 成对填写 | 单个 ID，不带引号、空格或 `tenantId:` 前缀 | 登录 `https://maas.antdigital.com/console/token-plan` → F12 → Console，执行 `JSON.parse(localStorage.getItem('dtmaas_user_info')||'{}').tenantId`（为空时取 `userId`） |
+| `consoleCookie` | 与 `tenantId` 成对填写 | `name1=value1; name2=value2; ...`，单行、分号+空格分隔，不带 `Cookie:` 前缀 | 在同一已登录页面按 F12 → Network → 刷新 → 点任一 `maas.antdigital.com` 请求 → Headers → Request Headers，复制完整 Cookie 值（含 HttpOnly；不要用 `document.cookie`） |
+
+- `tenantId` 和 `consoleCookie` 必须同时填写；只使用模型时两项都留空。
+- 插件会先用 `credit/plan/overview` 验证，再保存到账号 metadata；验证失败会直接提示，不会写入坏 Cookie。
+- 这条手动路径不依赖 `MAGPIE_PUBLIC_URL`、nginx 反代或本机登录助手，适用于 Docker / 网关模式。
 
 ### 2. 浏览器登录（专用无痕窗口，自动获取 Cookie / 租户 ID）— 用于「剩余积分」
 
@@ -51,9 +71,9 @@
    （Magpie 按 accountId 匹配账号，避免多个账号/重新登录时串号）。`auth.usage` 马上显示 **Credits 剩余**。
    无痕窗口自动关闭，**不需要手输验证码或粘贴 Cookie**。
 
-> ⚠ 已经用浏览器登录补好 consoleCookie 的账号，不要再用「改用 API 密钥」把同一把 Key 重新提交一遍：
-> 普通 API Key 登录不带 metadata，会把该账号已有的 consoleCookie/tenantId 覆盖掉（显示「还没有控制台会话」）。
-> 如果已经发生，点一次「浏览器登录（在当前电脑的浏览器打开）」即可补回；v0.1.6 起成功结果带 accountId 固定同一账号。
+> ⚠ 重新提交 API Key 时，如果 `tenantId` 和 `consoleCookie` 留空，会把该账号已有的 consoleCookie/tenantId 覆盖掉
+> （显示「还没有控制台会话」）。需要补回或更新时，直接在「DTMaaS API Key（可手动填写 Cookie）」里同时填写
+> Key + `tenantId` + `consoleCookie` 即可，不再依赖浏览器登录。
 
 #### 本机登录助手
 
@@ -73,7 +93,8 @@ node client-helper/maas-login-helper.mjs
 - 环境变量 `MAGPIE_PUBLIC_URL=https://<你的域名>:<端口>`，插件用它生成 `/__maas_login/start?state=…` 链接
 - nginx 把 `/__maas_login/` 反代到插件在 `127.0.0.1:17842` 上开的登录中转服务（GET `/__maas_login/start`、POST `/__maas_login/result`）
 - `MAGPIE_MAAS_RESULT_PORT` 可改结果服务端口（默认 17842）
-- 若只是用模型，选「DTMaaS API Key」方式直接填 Key 即可；浏览器登录只是多显示 Credits 余额。
+- Docker / 网关模式下，如果 3425/3430 不能把 `/__maas_login/` 转发给插件，直接用「DTMaaS API Key（可手动填写 Cookie）」手动填 `tenantId` + `consoleCookie`。
+- 若只是用模型，选「DTMaaS API Key（可手动填写 Cookie）」只填 Key 即可；浏览器登录只是多显示 Credits 余额。
 
 登录后账号卡片会显示 **Credits 剩余**（`balance` 窗口，magpie 显示“剩余 N 积分”，路由按剩余数决定先后），
 下面还带「本月已消费 Credits」和每个生效套餐的明细（套餐名 / 已用 / 总量 / 到期日）。
